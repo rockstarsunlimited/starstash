@@ -1,6 +1,6 @@
 [package]
 name = "starstash"
-version = "0.2.1"
+version = "0.3.0"
 authors = ["Rock Stars Unlimited"]
 edition = "2021"
 rust-version = "1.88"
@@ -15,11 +15,16 @@ categories = ["caching", "memory-management"]
 [features]
 default = ["postcard"]
 postcard = ["dep:postcard", "dep:serde"]
+rusqlite = ["dep:rusqlite"]
 
 [dependencies]
 postcard = { version = "1", features = ["alloc"], optional = true }
+rusqlite = { version = "0.44", features = ["blob"], optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 thiserror = "2"
+
+[dev-dependencies]
+rusqlite = { version = "0.44", features = ["bundled"] }
 
 [lints.rust]
 missing_docs = "warn"

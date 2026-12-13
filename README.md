@@ -40,7 +40,31 @@ fn main() -> Result<(), starstash::ParkingError> {
 }
 ```
 
-`InMemorySnapshotStore` is a reference implementation for tests. In a real app, implement `SnapshotStore` over encrypted files or an encrypted database, because parked values can contain private user data.
+`InMemorySnapshotStore` is a reference implementation for tests. In a real app, use `SqliteSnapshotStore` (behind the `rusqlite` feature) over an encrypted SQLCipher database, or implement `SnapshotStore` over encrypted files, because parked values can contain private user data.
+
+## Encrypted-at-rest snapshotting with SQLite / SQLCipher
+
+Enable the `rusqlite` feature to store parked snapshots inside an open SQLite or SQLCipher database using incremental BLOB I/O (`ZeroBlob` + `blob_open` inside a `SAVEPOINT`), inheriting your database's encryption key, WAL, and backup boundaries:
+
+```rust
+use std::time::Duration;
+use rusqlite::Connection;
+use starstash::{ParkingLot, ParkingPolicy, SqliteSnapshotStore};
+
+fn open_encrypted_lot(path: &str, key: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let conn = Connection::open(path)?;
+    // When using SQLCipher (`rusqlite` with `bundled-sqlcipher`), unlock the database first:
+    conn.pragma_update(None, "key", key)?;
+
+    let store = SqliteSnapshotStore::new(conn);
+    store.ensure_table()?;
+
+    let mut lot = ParkingLot::new(store, ParkingPolicy::idle_after(Duration::from_secs(60)));
+    lot.insert("project-1", vec![1_u8, 2, 3])?;
+    lot.park("project-1")?;
+    Ok(())
+}
+```
 
 ## Swapping codecs
 

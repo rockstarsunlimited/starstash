@@ -28,6 +28,11 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "rusqlite")]
+pub mod sqlite;
+#[cfg(feature = "rusqlite")]
+pub use sqlite::{SqliteSnapshotStore, SqliteStoreOptions};
+
 use std::collections::HashMap;
 use std::io;
 use std::time::{Duration, Instant};

@@ -3,18 +3,22 @@
 #![cfg(feature = "rusqlite")]
 
 use rusqlite::Connection;
+#[cfg(feature = "postcard")]
 use serde::{Deserialize, Serialize};
-use starstash::{
-    ParkingLot, ParkingPolicy, SnapshotStore, SqliteSnapshotStore, SqliteStoreOptions,
-};
+#[cfg(feature = "postcard")]
+use starstash::{ParkingLot, ParkingPolicy};
+use starstash::{SnapshotStore, SqliteSnapshotStore, SqliteStoreOptions};
+#[cfg(feature = "postcard")]
 use std::time::Duration;
 
+#[cfg(feature = "postcard")]
 #[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
 struct Document {
     title: String,
     blocks: Vec<u32>,
 }
 
+#[cfg(feature = "postcard")]
 #[test]
 fn sqlite_store_round_trips_through_parking_lot() {
     let conn = Connection::open_in_memory().unwrap();
@@ -132,4 +136,35 @@ fn sqlite_store_rejects_invalid_identifiers() {
         SqliteStoreOptions::new().table("bad; DROP TABLE users;--"),
     );
     assert!(result.is_err());
+}
+
+#[test]
+fn sqlite_store_handles_empty_payload() {
+    let conn = Connection::open_in_memory().unwrap();
+    let mut store = SqliteSnapshotStore::new(conn);
+    store.ensure_table().unwrap();
+
+    store.store("empty", &[]).unwrap();
+    assert_eq!(store.load("empty").unwrap().as_deref(), Some(&[][..]));
+}
+
+#[test]
+fn sqlite_store_rejects_mismatched_writer_byte_count() {
+    let conn = Connection::open_in_memory().unwrap();
+    let store = SqliteSnapshotStore::new(&conn);
+    store.ensure_table().unwrap();
+
+    let err = store.store_with_writer("k1", 10, |writer| {
+        writer
+            .write_all(b"short")
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+    });
+    assert!(err.is_err());
+
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM starstash_snapshots", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 0);
 }

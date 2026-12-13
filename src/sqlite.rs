@@ -220,9 +220,10 @@ impl<C: Borrow<Connection>> SqliteSnapshotStore<C> {
 
     /// Replaces one snapshot using SQLite incremental BLOB I/O inside a savepoint.
     ///
-    /// `payload_len` must equal the exact number of bytes that `write` will emit.
+    /// `payload_len` must equal the exact number of bytes that `write` emits;
+    /// otherwise the savepoint is rolled back and an error is returned.
     pub fn store_with_writer<F>(
-        &mut self,
+        &self,
         key: &str,
         payload_len: usize,
         write: F,
@@ -230,6 +231,26 @@ impl<C: Borrow<Connection>> SqliteSnapshotStore<C> {
     where
         F: FnOnce(&mut dyn Write) -> rusqlite::Result<()>,
     {
+        struct CountingWriter<W> {
+            inner: W,
+            written: usize,
+        }
+
+        impl<W: Write> Write for CountingWriter<W> {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                let n = self.inner.write(buf)?;
+                self.written = self
+                    .written
+                    .checked_add(n)
+                    .ok_or_else(|| io::Error::other("snapshot byte count overflow"))?;
+                Ok(n)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.inner.flush()
+            }
+        }
+
         let size = i32::try_from(payload_len)
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
         let conn = self.connection();
@@ -257,14 +278,32 @@ impl<C: Borrow<Connection>> SqliteSnapshotStore<C> {
             };
             let mut blob =
                 conn.blob_open(rusqlite::MAIN_DB, table.as_str(), "payload", row_id, false)?;
-            let mut writer = BufWriter::with_capacity(BLOB_BUFFER_CAPACITY, &mut blob);
-            let write_result = write(&mut writer).and_then(|()| {
-                writer
-                    .flush()
-                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
-            });
-            // Discard unwritten bytes after failure instead of retrying writes in BufWriter::drop.
-            let _ = writer.into_parts();
+            let write_result = {
+                let mut writer = CountingWriter {
+                    inner: BufWriter::with_capacity(BLOB_BUFFER_CAPACITY, &mut blob),
+                    written: 0,
+                };
+                let result = write(&mut writer).and_then(|()| {
+                    writer.flush().map_err(|error| {
+                        rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+                    })?;
+                    if writer.written != payload_len {
+                        return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!(
+                                    "snapshot writer emitted {} bytes, expected {payload_len}",
+                                    writer.written
+                                ),
+                            ),
+                        )));
+                    }
+                    Ok(())
+                });
+                // Discard unwritten bytes after failure instead of retrying writes in BufWriter::drop.
+                let _ = writer.inner.into_parts();
+                result
+            };
             let close_result = blob.close();
             write_result?;
             close_result?;
@@ -276,7 +315,7 @@ impl<C: Borrow<Connection>> SqliteSnapshotStore<C> {
     ///
     /// Returns `Ok(None)` if the key is absent or has a mismatched codec version
     /// (in which case the stale row is removed).
-    pub fn load_with_reader<T, F>(&mut self, key: &str, read: F) -> rusqlite::Result<Option<T>>
+    pub fn load_with_reader<T, F>(&self, key: &str, read: F) -> rusqlite::Result<Option<T>>
     where
         F: FnOnce(&mut Blob<'_>) -> rusqlite::Result<T>,
     {

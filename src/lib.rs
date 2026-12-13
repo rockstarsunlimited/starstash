@@ -10,6 +10,7 @@
 //! every access.
 //!
 //! ```
+//! # #[cfg(feature = "postcard")] {
 //! use std::time::Duration;
 //! use starstash::{InMemorySnapshotStore, ParkingLot, ParkingPolicy};
 //!
@@ -24,6 +25,7 @@
 //!
 //! // The next read restores it transparently.
 //! assert_eq!(lot.with("project-1", |items| items.len()).unwrap(), Some(3));
+//! # }
 //! ```
 
 #![forbid(unsafe_code)]

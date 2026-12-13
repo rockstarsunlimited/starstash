@@ -1,5 +1,7 @@
 //! Parking lifecycle, idle-clock, codec, and snapshot cleanup regressions.
 
+#![cfg(feature = "postcard")]
+
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::sync::{Arc, Mutex};

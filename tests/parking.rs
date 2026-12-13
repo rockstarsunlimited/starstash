@@ -1,10 +1,11 @@
-//! Parking lifecycle, idle-clock and snapshot cleanup regressions.
+//! Parking lifecycle, idle-clock, codec, and snapshot cleanup regressions.
 
 use serde::{Deserialize, Serialize};
-use std::thread::sleep;
-use std::time::Duration;
+use std::io;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use starstash::{InMemorySnapshotStore, ParkingLot, ParkingPolicy};
+use starstash::{Codec, InMemorySnapshotStore, ParkingLot, ParkingPolicy, SnapshotStore};
 
 #[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
 struct Projection {
@@ -22,28 +23,31 @@ fn projection() -> Projection {
 fn lot() -> ParkingLot<Projection, InMemorySnapshotStore> {
     ParkingLot::new(
         InMemorySnapshotStore::new(),
-        ParkingPolicy::idle_after(Duration::from_millis(20)),
+        ParkingPolicy::idle_after(Duration::from_secs(60)),
     )
 }
 
 #[test]
-fn park_idle_parks_slots_past_the_timeout() {
+fn park_idle_at_parks_slots_past_the_timeout_deterministically() {
     let mut lot = lot();
     lot.insert("p1", projection()).unwrap();
-    sleep(Duration::from_millis(40));
-    assert_eq!(lot.park_idle().unwrap(), 1);
+    let future = Instant::now() + Duration::from_secs(61);
+    assert_eq!(lot.park_idle_at(future).unwrap(), 1);
     assert!(lot.is_parked("p1"));
     assert_eq!(lot.parked_count(), 1);
+    assert_eq!(lot.live_count(), 0);
+    assert_eq!(lot.len(), 1);
 }
 
 #[test]
-fn park_idle_leaves_recently_read_slots_live() {
+fn park_idle_at_leaves_recently_read_slots_live() {
     let mut lot = lot();
     lot.insert("p1", projection()).unwrap();
-    sleep(Duration::from_millis(40));
-    lot.with("p1", |_| ()).unwrap(); // fresh read
-    assert_eq!(lot.park_idle().unwrap(), 0);
+    lot.with("p1", |_| ()).unwrap();
+    let soon = Instant::now() + Duration::from_secs(5);
+    assert_eq!(lot.park_idle_at(soon).unwrap(), 0);
     assert!(!lot.is_parked("p1"));
+    assert_eq!(lot.live_count(), 1);
 }
 
 #[test]
@@ -59,8 +63,24 @@ fn read_auto_unparks_a_valid_snapshot() {
 }
 
 #[test]
+fn with_mut_unparks_and_persists_mutation() {
+    let mut lot = lot();
+    lot.insert("p1", projection()).unwrap();
+    assert!(lot.park("p1").unwrap());
+
+    lot.with_mut("p1", |value| {
+        value.title = "edited".to_string();
+    })
+    .unwrap();
+    assert!(!lot.is_parked("p1"));
+
+    assert!(lot.park("p1").unwrap());
+    let title = lot.with("p1", |value| value.title.clone()).unwrap();
+    assert_eq!(title.as_deref(), Some("edited"));
+}
+
+#[test]
 fn insert_over_a_parked_slot_removes_its_snapshot() {
-    use starstash::SnapshotStore;
     let mut lot = lot();
     lot.insert("p1", projection()).unwrap();
     assert!(lot.park("p1").unwrap());
@@ -72,20 +92,22 @@ fn insert_over_a_parked_slot_removes_its_snapshot() {
 }
 
 #[test]
-fn invalidate_forces_reload_without_unparking() {
+fn invalidate_drops_parked_slot_and_forces_reload_without_unparking() {
     let mut lot = lot();
     lot.insert("p1", projection()).unwrap();
     lot.park("p1").unwrap();
 
-    // A transcript write lands while the project is parked.
-    lot.invalidate("p1");
-    assert!(lot.is_parked("p1"), "invalidate must not unpark");
+    assert!(lot.invalidate("p1").unwrap());
+    assert!(
+        !lot.is_parked("p1"),
+        "invalidated slot must not remain as a zombie"
+    );
+    assert_eq!(lot.parked_count(), 0);
+    assert!(lot.is_empty());
 
-    // The next read reports "reload from source" instead of serving stale state.
     let stale = lot.with("p1", |_| "served from snapshot").unwrap();
     assert_eq!(stale, None);
 
-    // Recompute and re-insert, then reads work again.
     lot.insert("p1", projection()).unwrap();
     let fresh = lot.with("p1", |value| value.title.clone()).unwrap();
     assert_eq!(fresh.as_deref(), Some("root"));
@@ -96,9 +118,10 @@ fn remove_drops_slot_and_snapshot() {
     let mut lot = lot();
     lot.insert("p1", projection()).unwrap();
     lot.park("p1").unwrap();
-    lot.remove("p1").unwrap();
-    assert!(!lot.is_parked("p1"));
+    assert!(lot.remove("p1").unwrap());
+    assert!(!lot.contains_key("p1"));
     assert_eq!(lot.parked_count(), 0);
+    assert!(lot.is_empty());
     let gone = lot.with("p1", |_| ()).unwrap();
     assert_eq!(gone, None);
 }
@@ -107,48 +130,102 @@ fn remove_drops_slot_and_snapshot() {
 fn note_write_keeps_idle_tracking_honest() {
     let mut lot = lot();
     lot.insert("p1", projection()).unwrap();
-    sleep(Duration::from_millis(40));
     lot.note_write("p1");
+    let future = Instant::now() + Duration::from_secs(61);
     assert_eq!(
-        lot.park_idle().unwrap(),
+        lot.park_idle_at(future).unwrap(),
         1,
         "writes must not refresh read idleness"
     );
 }
 
 #[test]
-fn unpark_removes_snapshot_and_preserves_parked_state_when_cleanup_fails() {
-    use starstash::SnapshotStore;
-    use std::sync::{Arc, Mutex};
-    struct Store(Arc<Mutex<(Option<Vec<u8>>, bool)>>);
-    impl SnapshotStore for Store {
-        fn store(&mut self, _: &str, bytes: &[u8]) -> std::io::Result<()> {
+fn policy_and_collection_ergonomics() {
+    let mut lot = lot();
+    assert!(lot.is_empty());
+    assert_eq!(
+        lot.policy(),
+        ParkingPolicy::idle_after(Duration::from_secs(60))
+    );
+
+    lot.set_policy(ParkingPolicy::idle_after(Duration::from_secs(10)));
+    assert_eq!(
+        lot.policy(),
+        ParkingPolicy::idle_after(Duration::from_secs(10))
+    );
+
+    lot.insert("a", projection()).unwrap();
+    lot.insert("b", projection()).unwrap();
+    assert_eq!(lot.len(), 2);
+    assert_eq!(lot.live_count(), 2);
+    assert!(lot.contains_key("a"));
+
+    lot.park("a").unwrap();
+    assert_eq!(lot.live_count(), 1);
+    assert_eq!(lot.parked_count(), 1);
+}
+
+#[test]
+fn remove_and_invalidate_preserve_parked_state_when_store_remove_fails() {
+    struct FailingRemoveStore(Arc<Mutex<(Option<Vec<u8>>, bool)>>);
+    impl SnapshotStore for FailingRemoveStore {
+        fn store(&mut self, _: &str, bytes: &[u8]) -> io::Result<()> {
             self.0.lock().unwrap().0 = Some(bytes.to_vec());
             Ok(())
         }
-        fn load(&mut self, _: &str) -> std::io::Result<Option<Vec<u8>>> {
+        fn load(&mut self, _: &str) -> io::Result<Option<Vec<u8>>> {
             Ok(self.0.lock().unwrap().0.clone())
         }
-        fn remove(&mut self, _: &str) -> std::io::Result<()> {
+        fn remove(&mut self, _: &str) -> io::Result<()> {
             let mut state = self.0.lock().unwrap();
             if state.1 {
-                return Err(std::io::Error::other("cleanup failed"));
+                return Err(io::Error::other("remove failed"));
             }
             state.0 = None;
             Ok(())
         }
     }
+
     let state = Arc::new(Mutex::new((None, true)));
-    let mut lot = ParkingLot::new(Store(Arc::clone(&state)), ParkingPolicy::sixty_seconds());
+    let mut lot = ParkingLot::new(
+        FailingRemoveStore(Arc::clone(&state)),
+        ParkingPolicy::sixty_seconds(),
+    );
     lot.insert("p1", projection()).unwrap();
     lot.park("p1").unwrap();
-    assert!(lot.with("p1", |_| ()).is_err());
+
+    assert!(lot.remove("p1").is_err());
     assert!(lot.is_parked("p1"));
-    assert!(state.lock().unwrap().0.is_some());
+    assert!(lot.invalidate("p1").is_err());
+    assert!(lot.is_parked("p1"));
+
     state.lock().unwrap().1 = false;
-    assert_eq!(
-        lot.with("p1", |value| value.title.clone()).unwrap(),
-        Some("root".into())
-    );
+    assert!(lot.remove("p1").unwrap());
+    assert!(lot.is_empty());
     assert!(state.lock().unwrap().0.is_none());
+}
+
+#[test]
+fn custom_codec_works() {
+    struct Utf8Codec;
+    impl Codec<String> for Utf8Codec {
+        fn encode(&self, value: &String) -> Result<Vec<u8>, String> {
+            Ok(value.as_bytes().to_vec())
+        }
+        fn decode(&self, bytes: &[u8]) -> Result<String, String> {
+            String::from_utf8(bytes.to_vec()).map_err(|e| e.to_string())
+        }
+    }
+
+    let mut lot = ParkingLot::with_codec(
+        InMemorySnapshotStore::new(),
+        ParkingPolicy::sixty_seconds(),
+        Utf8Codec,
+    );
+    lot.insert("k", "hello".to_string()).unwrap();
+    assert!(lot.park("k").unwrap());
+    assert_eq!(
+        lot.with("k", |s| s.clone()).unwrap().as_deref(),
+        Some("hello")
+    );
 }

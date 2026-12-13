@@ -2,8 +2,8 @@
 //!
 //! After an idle timeout, serialize a value to a [`SnapshotStore`] and free it
 //! from memory; rehydrate on the next read. Reads unpark a slot. Writes to a
-//! parked slot do **not** force a rehydrate: they invalidate the snapshot so
-//! the next read reloads from the source of truth.
+//! parked slot do **not** force a rehydrate: they invalidate and drop the
+//! snapshot so the next read reloads from the source of truth.
 //!
 //! This suits local-first desktop and GUI applications that keep several large
 //! documents open: a bounded RAM footprint without paying a full reload on
@@ -32,8 +32,6 @@ use std::collections::HashMap;
 use std::io;
 use std::time::{Duration, Instant};
 
-use serde::{de::DeserializeOwned, Serialize};
-
 /// Errors produced by [`ParkingLot`].
 #[derive(Debug, thiserror::Error)]
 pub enum ParkingError {
@@ -45,6 +43,36 @@ pub enum ParkingError {
     Codec(String),
 }
 
+/// Serializes and deserializes parked values.
+///
+/// Implement this trait to use a custom format or layer compression (for
+/// example `zstd` or `lz4`) on top of your preferred serializer.
+pub trait Codec<T> {
+    /// Encodes `value` into bytes for storage in a [`SnapshotStore`].
+    fn encode(&self, value: &T) -> Result<Vec<u8>, String>;
+    /// Decodes a value from bytes loaded from a [`SnapshotStore`].
+    fn decode(&self, bytes: &[u8]) -> Result<T, String>;
+}
+
+/// Default [`Codec`] backed by [`postcard`] (Serde-based, compact varint encoding).
+#[cfg(feature = "postcard")]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PostcardCodec;
+
+#[cfg(feature = "postcard")]
+impl<T> Codec<T> for PostcardCodec
+where
+    T: serde::Serialize + serde::de::DeserializeOwned,
+{
+    fn encode(&self, value: &T) -> Result<Vec<u8>, String> {
+        postcard::to_allocvec(value).map_err(|error| error.to_string())
+    }
+
+    fn decode(&self, bytes: &[u8]) -> Result<T, String> {
+        postcard::from_bytes(bytes).map_err(|error| error.to_string())
+    }
+}
+
 /// Tracks read/write activity for one parkable value.
 #[derive(Debug, Clone)]
 pub struct IdleClock {
@@ -53,32 +81,47 @@ pub struct IdleClock {
 }
 
 impl IdleClock {
-    /// Starts a clock stamped at creation.
+    /// Starts a clock stamped at the current instant.
     pub fn now() -> Self {
+        Self::at(Instant::now())
+    }
+
+    /// Starts a clock stamped at `now` (useful for deterministic tests).
+    pub fn at(now: Instant) -> Self {
         Self {
-            last_read: Instant::now(),
-            last_write: Instant::now(),
+            last_read: now,
+            last_write: now,
         }
     }
 
-    /// Records a read.
+    /// Records a read at the current instant.
     pub fn note_read(&mut self) {
         self.last_read = Instant::now();
     }
 
-    /// Records a write.
+    /// Records a write at the current instant.
     pub fn note_write(&mut self) {
         self.last_write = Instant::now();
     }
 
     /// Time since the last read.
     pub fn since_last_read(&self) -> Duration {
-        self.last_read.elapsed()
+        self.since_last_read_at(Instant::now())
+    }
+
+    /// Time since the last read relative to `now`.
+    pub fn since_last_read_at(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.last_read)
     }
 
     /// Time since the last write.
     pub fn since_last_write(&self) -> Duration {
-        self.last_write.elapsed()
+        self.since_last_write_at(Instant::now())
+    }
+
+    /// Time since the last write relative to `now`.
+    pub fn since_last_write_at(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.last_write)
     }
 }
 
@@ -104,7 +147,12 @@ impl ParkingPolicy {
 
     /// Whether the clock has been idle long enough to park.
     pub fn should_park(&self, clock: &IdleClock) -> bool {
-        clock.since_last_read() >= self.idle_after
+        self.should_park_at(clock, Instant::now())
+    }
+
+    /// Whether the clock has been idle long enough to park at `now`.
+    pub fn should_park_at(&self, clock: &IdleClock, now: Instant) -> bool {
+        clock.since_last_read_at(now) >= self.idle_after
     }
 }
 
@@ -155,7 +203,7 @@ impl SnapshotStore for InMemorySnapshotStore {
 #[derive(Debug)]
 enum SlotState<T> {
     Live(T),
-    Parked { snapshot_valid: bool },
+    Parked,
 }
 
 #[derive(Debug)]
@@ -164,24 +212,85 @@ struct Slot<T> {
     clock: IdleClock,
 }
 
-/// A set of parkable values keyed by string, backed by a snapshot store.
-pub struct ParkingLot<T, S: SnapshotStore> {
+/// A set of parkable values keyed by string, backed by a [`SnapshotStore`] and [`Codec`].
+#[cfg(feature = "postcard")]
+pub struct ParkingLot<T, S: SnapshotStore, C = PostcardCodec> {
     store: S,
+    codec: C,
     policy: ParkingPolicy,
     slots: HashMap<String, Slot<T>>,
 }
 
-impl<T, S: SnapshotStore> ParkingLot<T, S>
+/// A set of parkable values keyed by string, backed by a [`SnapshotStore`] and [`Codec`].
+#[cfg(not(feature = "postcard"))]
+pub struct ParkingLot<T, S: SnapshotStore, C> {
+    store: S,
+    codec: C,
+    policy: ParkingPolicy,
+    slots: HashMap<String, Slot<T>>,
+}
+
+#[cfg(feature = "postcard")]
+impl<T, S: SnapshotStore> ParkingLot<T, S, PostcardCodec>
 where
-    T: Serialize + DeserializeOwned,
+    T: serde::Serialize + serde::de::DeserializeOwned,
 {
-    /// Creates a lot over `store` with the given parking policy.
+    /// Creates a lot over `store` with the given parking policy and [`PostcardCodec`].
     pub fn new(store: S, policy: ParkingPolicy) -> Self {
+        Self::with_codec(store, policy, PostcardCodec)
+    }
+}
+
+impl<T, S: SnapshotStore, C: Codec<T>> ParkingLot<T, S, C> {
+    /// Creates a lot over `store` with a custom [`Codec`].
+    pub fn with_codec(store: S, policy: ParkingPolicy, codec: C) -> Self {
         Self {
             store,
+            codec,
             policy,
             slots: HashMap::new(),
         }
+    }
+
+    /// Returns the active parking policy.
+    pub fn policy(&self) -> ParkingPolicy {
+        self.policy
+    }
+
+    /// Updates the parking policy for future idle checks.
+    pub fn set_policy(&mut self, policy: ParkingPolicy) {
+        self.policy = policy;
+    }
+
+    /// Total number of slots (live plus parked).
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// True if the lot contains no slots.
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    /// True if `key` is present (either live or parked).
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.slots.contains_key(key)
+    }
+
+    /// Number of currently live (in-memory) slots.
+    pub fn live_count(&self) -> usize {
+        self.slots
+            .values()
+            .filter(|slot| matches!(slot.state, SlotState::Live(_)))
+            .count()
+    }
+
+    /// Number of currently parked slots.
+    pub fn parked_count(&self) -> usize {
+        self.slots
+            .values()
+            .filter(|slot| matches!(slot.state, SlotState::Parked))
+            .count()
     }
 
     /// Inserts a live value, replacing any previous slot.
@@ -207,55 +316,70 @@ where
     pub fn is_parked(&self, key: &str) -> bool {
         matches!(
             self.slots.get(key).map(|slot| &slot.state),
-            Some(SlotState::Parked { .. })
+            Some(SlotState::Parked)
         )
     }
 
-    /// Number of parked slots.
-    pub fn parked_count(&self) -> usize {
-        self.slots
-            .values()
-            .filter(|slot| matches!(slot.state, SlotState::Parked { .. }))
-            .count()
+    /// Reads a value through `f`, auto-unparking a parked snapshot first.
+    ///
+    /// Updates the slot's read clock. Returns `Ok(None)` when the key is absent
+    /// (including after [`invalidate`](Self::invalidate)), so callers should
+    /// reload from the source of truth.
+    pub fn with<R>(
+        &mut self,
+        key: &str,
+        f: impl FnOnce(&T) -> R,
+    ) -> Result<Option<R>, ParkingError> {
+        self.ensure_live(key)?;
+        let Some(slot) = self.slots.get_mut(key) else {
+            return Ok(None);
+        };
+        slot.clock.note_read();
+        match &slot.state {
+            SlotState::Live(value) => Ok(Some(f(value))),
+            SlotState::Parked => unreachable!("slot was just transitioned to live"),
+        }
     }
 
-    /// Reads a value through `f`, auto-unparking a valid parked snapshot first.
+    /// Mutates a value through `f`, auto-unparking a parked snapshot first.
     ///
-    /// Returns `Ok(None)` when the key is absent or its snapshot was
-    /// invalidated, so callers should reload from the source of truth.
-    pub fn with<R>(
+    /// Updates both read and write clocks so idle tracking stays accurate.
+    /// Returns `Ok(None)` when the key is absent.
+    pub fn with_mut<R>(
         &mut self,
         key: &str,
         f: impl FnOnce(&mut T) -> R,
     ) -> Result<Option<R>, ParkingError> {
+        self.ensure_live(key)?;
         let Some(slot) = self.slots.get_mut(key) else {
             return Ok(None);
         };
+        slot.clock.note_read();
+        slot.clock.note_write();
         match &mut slot.state {
-            SlotState::Live(value) => {
-                slot.clock.note_read();
-                Ok(Some(f(value)))
-            }
-            SlotState::Parked { snapshot_valid } => {
-                if !*snapshot_valid {
-                    return Ok(None);
-                }
-                let bytes = self.store.load(key)?.ok_or_else(|| {
-                    ParkingError::Codec(format!("missing snapshot for key {key}"))
-                })?;
-                let value: T = bincode::deserialize(&bytes)
-                    .map_err(|error| ParkingError::Codec(error.to_string()))?;
-                self.store.remove(key)?;
-                slot.clock.note_read();
-                slot.state = SlotState::Live(value);
-                match &mut slot.state {
-                    SlotState::Live(value) => Ok(Some(f(value))),
-                    SlotState::Parked { .. } => {
-                        unreachable!("slot was just transitioned to live")
-                    }
-                }
-            }
+            SlotState::Live(value) => Ok(Some(f(value))),
+            SlotState::Parked => unreachable!("slot was just transitioned to live"),
         }
+    }
+
+    fn ensure_live(&mut self, key: &str) -> Result<(), ParkingError> {
+        let is_parked = matches!(
+            self.slots.get(key).map(|slot| &slot.state),
+            Some(SlotState::Parked)
+        );
+        if !is_parked {
+            return Ok(());
+        }
+        let bytes = self
+            .store
+            .load(key)?
+            .ok_or_else(|| ParkingError::Codec(format!("missing snapshot for key {key}")))?;
+        let value = self.codec.decode(&bytes).map_err(ParkingError::Codec)?;
+        self.store.remove(key)?;
+        if let Some(slot) = self.slots.get_mut(key) {
+            slot.state = SlotState::Live(value);
+        }
+        Ok(())
     }
 
     /// Parks one slot immediately, serializing its live value.
@@ -268,22 +392,27 @@ where
         let SlotState::Live(value) = &slot.state else {
             return Ok(false);
         };
-        let bytes =
-            bincode::serialize(value).map_err(|error| ParkingError::Codec(error.to_string()))?;
+        let bytes = self.codec.encode(value).map_err(ParkingError::Codec)?;
         self.store.store(key, &bytes)?;
-        slot.state = SlotState::Parked {
-            snapshot_valid: true,
-        };
+        slot.state = SlotState::Parked;
         Ok(true)
     }
 
     /// Parks every slot idle long enough per the policy. Returns how many parked.
     pub fn park_idle(&mut self) -> Result<usize, ParkingError> {
+        self.park_idle_at(Instant::now())
+    }
+
+    /// Parks every slot idle long enough per the policy as of `now`.
+    ///
+    /// Useful for deterministic tests without sleeping.
+    pub fn park_idle_at(&mut self, now: Instant) -> Result<usize, ParkingError> {
         let keys: Vec<String> = self
             .slots
             .iter()
             .filter(|(_, slot)| {
-                matches!(slot.state, SlotState::Live(_)) && self.policy.should_park(&slot.clock)
+                matches!(slot.state, SlotState::Live(_))
+                    && self.policy.should_park_at(&slot.clock, now)
             })
             .map(|(key, _)| key.clone())
             .collect();
@@ -296,19 +425,22 @@ where
         Ok(parked)
     }
 
-    /// Marks a parked snapshot stale: the next read must reload from source.
+    /// Invalidates a parked snapshot without unparking it.
     ///
-    /// Does **not** unpark. This is the write-while-parked path: the write
-    /// lands in the source of truth, the derived snapshot stops being valid,
-    /// and the next read reloads instead of serving stale state.
-    pub fn invalidate(&mut self, key: &str) {
+    /// Removes the snapshot from the store first; if that succeeds, the parked
+    /// slot is removed from the lot so the next read sees `Ok(None)` and reloads
+    /// from the source of truth. For a live slot, notes a write and returns
+    /// `Ok(false)`. Returns `Ok(true)` if a parked snapshot was invalidated.
+    pub fn invalidate(&mut self, key: &str) -> Result<bool, ParkingError> {
+        if self.is_parked(key) {
+            self.store.remove(key)?;
+            self.slots.remove(key);
+            return Ok(true);
+        }
         if let Some(slot) = self.slots.get_mut(key) {
-            if let SlotState::Parked { snapshot_valid } = &mut slot.state {
-                *snapshot_valid = false;
-                let _ = self.store.remove(key);
-            }
             slot.clock.note_write();
         }
+        Ok(false)
     }
 
     /// Notes a write on a slot (keeps idle tracking honest for live slots).
@@ -318,11 +450,16 @@ where
         }
     }
 
-    /// Removes a slot and its snapshot.
-    pub fn remove(&mut self, key: &str) -> Result<(), ParkingError> {
-        self.slots.remove(key);
-        self.store.remove(key)?;
-        Ok(())
+    /// Removes a slot and, if parked, its snapshot.
+    ///
+    /// For parked slots, removes the snapshot from the store before dropping
+    /// the slot so an I/O failure leaves state consistent. Live slots skip
+    /// store I/O. Returns `Ok(true)` if a slot was removed.
+    pub fn remove(&mut self, key: &str) -> Result<bool, ParkingError> {
+        if self.is_parked(key) {
+            self.store.remove(key)?;
+        }
+        Ok(self.slots.remove(key).is_some())
     }
 
     /// Consumes the lot, returning the store (for tests and teardown).

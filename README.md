@@ -42,11 +42,37 @@ fn main() -> Result<(), starstash::ParkingError> {
 
 `InMemorySnapshotStore` is a reference implementation for tests. In a real app, implement `SnapshotStore` over encrypted files or an encrypted database, because parked values can contain private user data.
 
+## Swapping codecs
+
+By default `starstash` uses `PostcardCodec` (via the `postcard` feature). To use `bincode`, `rkyv`, `serde_json`, or layer compression (`zstd`, `lz4`), implement `Codec<T>` and construct the lot with `ParkingLot::with_codec` (you can also set `default-features = false` to drop `postcard` and `serde` completely):
+
+```rust
+use starstash::{Codec, InMemorySnapshotStore, ParkingLot, ParkingPolicy};
+
+struct MyCodec;
+
+impl Codec<MyState> for MyCodec {
+    fn encode(&self, value: &MyState) -> Result<Vec<u8>, String> {
+        // e.g. postcard, bincode, rkyv, or zstd-compressed bytes
+        todo!()
+    }
+    fn decode(&self, bytes: &[u8]) -> Result<MyState, String> {
+        todo!()
+    }
+}
+
+let lot = ParkingLot::with_codec(
+    InMemorySnapshotStore::new(),
+    ParkingPolicy::sixty_seconds(),
+    MyCodec,
+);
+```
+
 ## What it is not
 
 - Not a general-purpose cache. There is no eviction or refresh policy to tune: a parked value stays recoverable until you invalidate or remove it.
 - Not async or thread-aware. `ParkingLot` is a plain synchronous struct; wrap it in a mutex if several threads share it.
-- Not a stable serialization format. Snapshots use bincode, so both sides must run compatible types.
+- Not a long-term wire format by itself. The default `PostcardCodec` assumes compatible types across park and unpark; swap in a versioned `Codec` if you need cross-version compatibility.
 
 ## How it compares
 

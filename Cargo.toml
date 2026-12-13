@@ -1,0 +1,21 @@
+[package]
+name = "starstash"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100.1"
+license = "MIT OR Apache-2.0"
+description = "Park idle values in a snapshot store to free their memory, then rehydrate them on the next read."
+repository = "https://github.com/rockstarsunlimited/starstash"
+documentation = "https://docs.rs/starstash"
+readme = "README.md"
+keywords = ["cache", "serialization", "memory", "idle", "desktop"]
+categories = ["caching", "memory-management"]
+
+[dependencies]
+bincode = "1.3"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "warn"

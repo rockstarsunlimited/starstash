@@ -2,7 +2,7 @@
 name = "starstash"
 version = "0.2.0"
 edition = "2021"
-rust-version = "1.77"
+rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 description = "Park idle values in a snapshot store to free their memory, then rehydrate them on the next read."
 repository = "https://github.com/rockstarsunlimited/starstash"

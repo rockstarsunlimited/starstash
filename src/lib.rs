@@ -48,6 +48,9 @@ pub enum ParkingError {
     /// Snapshot (de)serialization failed.
     #[error("snapshot codec error: {0}")]
     Codec(String),
+    /// No snapshot exists in the store for a parked slot.
+    #[error("missing snapshot for key {0}")]
+    MissingSnapshot(String),
 }
 
 /// Serializes and deserializes parked values.
@@ -226,6 +229,7 @@ pub struct ParkingLot<T, S: SnapshotStore, C = PostcardCodec> {
     codec: C,
     policy: ParkingPolicy,
     slots: HashMap<String, Slot<T>>,
+    live_count: usize,
 }
 
 /// A set of parkable values keyed by string, backed by a [`SnapshotStore`] and [`Codec`].
@@ -235,6 +239,7 @@ pub struct ParkingLot<T, S: SnapshotStore, C> {
     codec: C,
     policy: ParkingPolicy,
     slots: HashMap<String, Slot<T>>,
+    live_count: usize,
 }
 
 #[cfg(feature = "postcard")]
@@ -256,6 +261,7 @@ impl<T, S: SnapshotStore, C: Codec<T>> ParkingLot<T, S, C> {
             codec,
             policy,
             slots: HashMap::new(),
+            live_count: 0,
         }
     }
 
@@ -286,18 +292,12 @@ impl<T, S: SnapshotStore, C: Codec<T>> ParkingLot<T, S, C> {
 
     /// Number of currently live (in-memory) slots.
     pub fn live_count(&self) -> usize {
-        self.slots
-            .values()
-            .filter(|slot| matches!(slot.state, SlotState::Live(_)))
-            .count()
+        self.live_count
     }
 
     /// Number of currently parked slots.
     pub fn parked_count(&self) -> usize {
-        self.slots
-            .values()
-            .filter(|slot| matches!(slot.state, SlotState::Parked))
-            .count()
+        self.slots.len().saturating_sub(self.live_count)
     }
 
     /// Inserts a live value, replacing any previous slot.
@@ -309,13 +309,19 @@ impl<T, S: SnapshotStore, C: Codec<T>> ParkingLot<T, S, C> {
         if self.is_parked(key) {
             self.store.remove(key)?;
         }
-        self.slots.insert(
+        let prev = self.slots.insert(
             key.to_string(),
             Slot {
                 state: SlotState::Live(value),
                 clock: IdleClock::now(),
             },
         );
+        if !matches!(
+            prev.as_ref().map(|slot| &slot.state),
+            Some(SlotState::Live(_))
+        ) {
+            self.live_count += 1;
+        }
         Ok(())
     }
 
@@ -380,10 +386,13 @@ impl<T, S: SnapshotStore, C: Codec<T>> ParkingLot<T, S, C> {
         let bytes = self
             .store
             .load(key)?
-            .ok_or_else(|| ParkingError::Codec(format!("missing snapshot for key {key}")))?;
+            .ok_or_else(|| ParkingError::MissingSnapshot(key.to_string()))?;
         let value = self.codec.decode(&bytes).map_err(ParkingError::Codec)?;
         self.store.remove(key)?;
         if let Some(slot) = self.slots.get_mut(key) {
+            if matches!(slot.state, SlotState::Parked) {
+                self.live_count += 1;
+            }
             slot.state = SlotState::Live(value);
         }
         Ok(())
@@ -402,6 +411,7 @@ impl<T, S: SnapshotStore, C: Codec<T>> ParkingLot<T, S, C> {
         let bytes = self.codec.encode(value).map_err(ParkingError::Codec)?;
         self.store.store(key, &bytes)?;
         slot.state = SlotState::Parked;
+        self.live_count = self.live_count.saturating_sub(1);
         Ok(true)
     }
 
@@ -411,6 +421,9 @@ impl<T, S: SnapshotStore, C: Codec<T>> ParkingLot<T, S, C> {
     }
 
     /// Parks every slot idle long enough per the policy as of `now`.
+    ///
+    /// Continues attempting to park remaining idle slots if one fails, returning
+    /// the first error encountered after all idle slots have been processed.
     ///
     /// Useful for deterministic tests without sleeping.
     pub fn park_idle_at(&mut self, now: Instant) -> Result<usize, ParkingError> {
@@ -424,12 +437,22 @@ impl<T, S: SnapshotStore, C: Codec<T>> ParkingLot<T, S, C> {
             .map(|(key, _)| key.clone())
             .collect();
         let mut parked = 0;
+        let mut first_error = None;
         for key in keys {
-            if self.park(&key)? {
-                parked += 1;
+            match self.park(&key) {
+                Ok(true) => parked += 1,
+                Ok(false) => {}
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
             }
         }
-        Ok(parked)
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(parked),
+        }
     }
 
     /// Invalidates a parked snapshot without unparking it.
@@ -466,7 +489,15 @@ impl<T, S: SnapshotStore, C: Codec<T>> ParkingLot<T, S, C> {
         if self.is_parked(key) {
             self.store.remove(key)?;
         }
-        Ok(self.slots.remove(key).is_some())
+        match self.slots.remove(key) {
+            Some(slot) => {
+                if matches!(slot.state, SlotState::Live(_)) {
+                    self.live_count = self.live_count.saturating_sub(1);
+                }
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 
     /// Consumes the lot, returning the store (for tests and teardown).

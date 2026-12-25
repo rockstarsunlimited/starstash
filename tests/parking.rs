@@ -231,3 +231,91 @@ fn custom_codec_works() {
         Some("hello")
     );
 }
+
+#[test]
+fn park_idle_at_continues_after_store_error() {
+    #[derive(Default)]
+    struct FailKeyStore {
+        inner: InMemorySnapshotStore,
+        fail_key: &'static str,
+    }
+
+    impl SnapshotStore for FailKeyStore {
+        fn store(&mut self, key: &str, bytes: &[u8]) -> io::Result<()> {
+            if key == self.fail_key {
+                return Err(io::Error::other("injected store error"));
+            }
+            self.inner.store(key, bytes)
+        }
+        fn load(&mut self, key: &str) -> io::Result<Option<Vec<u8>>> {
+            self.inner.load(key)
+        }
+        fn remove(&mut self, key: &str) -> io::Result<()> {
+            self.inner.remove(key)
+        }
+    }
+
+    let store = FailKeyStore {
+        inner: InMemorySnapshotStore::new(),
+        fail_key: "b",
+    };
+    let mut lot = ParkingLot::new(store, ParkingPolicy::idle_after(Duration::from_millis(10)));
+    for key in ["a", "b", "c"] {
+        lot.insert(key, vec![1_u8, 2, 3]).unwrap();
+    }
+    let err = lot
+        .park_idle_at(Instant::now() + Duration::from_secs(1))
+        .unwrap_err();
+    assert!(matches!(err, starstash::ParkingError::Store(_)));
+    assert_eq!(lot.parked_count(), 2);
+    assert_eq!(lot.live_count(), 1);
+    assert!(lot.is_parked("a"));
+    assert!(!lot.is_parked("b"));
+    assert!(lot.is_parked("c"));
+}
+
+#[test]
+fn missing_snapshot_returns_dedicated_error_variant() {
+    #[derive(Default)]
+    struct EmptyLoadStore;
+
+    impl SnapshotStore for EmptyLoadStore {
+        fn store(&mut self, _key: &str, _bytes: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+        fn load(&mut self, _key: &str) -> io::Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+        fn remove(&mut self, _key: &str) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut lot = ParkingLot::new(EmptyLoadStore, ParkingPolicy::sixty_seconds());
+    lot.insert("gone", vec![1_u8]).unwrap();
+    assert!(lot.park("gone").unwrap());
+    let err = lot.with("gone", |v| v.len()).unwrap_err();
+    assert!(matches!(err, starstash::ParkingError::MissingSnapshot(k) if k == "gone"));
+}
+
+#[test]
+fn counters_stay_consistent_across_lifecycle() {
+    let mut lot = ParkingLot::new(InMemorySnapshotStore::new(), ParkingPolicy::sixty_seconds());
+    lot.insert("a", vec![1_u8]).unwrap();
+    lot.insert("a", vec![2_u8]).unwrap();
+    lot.insert("b", vec![3_u8]).unwrap();
+    assert_eq!((lot.live_count(), lot.parked_count()), (2, 0));
+    lot.park("a").unwrap();
+    assert_eq!((lot.live_count(), lot.parked_count()), (1, 1));
+    // Re-inserting over a parked slot transitions it back to live.
+    lot.insert("a", vec![4_u8]).unwrap();
+    assert_eq!((lot.live_count(), lot.parked_count()), (2, 0));
+    lot.park("b").unwrap();
+    assert_eq!((lot.live_count(), lot.parked_count()), (1, 1));
+    // Invalidating a parked slot drops it without touching live_count.
+    assert!(lot.invalidate("b").unwrap());
+    assert_eq!((lot.live_count(), lot.parked_count()), (1, 0));
+    // Removing a live slot decrements live_count.
+    assert!(lot.remove("a").unwrap());
+    assert_eq!((lot.live_count(), lot.parked_count()), (0, 0));
+}

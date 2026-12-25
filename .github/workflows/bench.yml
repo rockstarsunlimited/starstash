@@ -54,11 +54,15 @@ jobs:
       - name: Run benchmarks
         env:
           BASELINE: ${{ github.ref_name }}
-        run: cargo bench --all-features --benches -- --save-baseline "$BASELINE"
+        run: |
+          SAFE_BASELINE="${BASELINE//\//-}"
+          cargo bench --all-features --benches -- --save-baseline "$SAFE_BASELINE"
       - name: Summarise scores
         env:
           BASELINE: ${{ github.ref_name }}
-        run: python3 scripts/bench_gate.py record "$BASELINE"
+        run: |
+          SAFE_BASELINE="${BASELINE//\//-}"
+          python3 scripts/bench_gate.py record "$SAFE_BASELINE"
       - uses: actions/upload-artifact@v4
         with:
           name: bench-${{ github.sha }}

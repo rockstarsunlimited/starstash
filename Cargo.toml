@@ -12,6 +12,9 @@ readme = "README.md"
 keywords = ["cache", "serialization", "memory", "idle", "desktop"]
 categories = ["caching", "memory-management"]
 
+[lib]
+bench = false
+
 [features]
 default = ["postcard"]
 postcard = ["dep:postcard", "dep:serde"]

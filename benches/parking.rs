@@ -17,10 +17,8 @@ fn park_and_rehydrate(c: &mut Criterion) {
     for len in [1_024_usize, 1_048_576, 16_777_216] {
         group.throughput(Throughput::Bytes(len as u64));
         group.bench_with_input(BenchmarkId::from_parameter(len), &len, |b, &len| {
-            let mut lot = ParkingLot::new(
-                InMemorySnapshotStore::new(),
-                ParkingPolicy::sixty_seconds(),
-            );
+            let mut lot =
+                ParkingLot::new(InMemorySnapshotStore::new(), ParkingPolicy::sixty_seconds());
             lot.insert("doc", payload(len)).unwrap();
             b.iter(|| {
                 lot.park("doc").unwrap();

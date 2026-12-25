@@ -17,7 +17,7 @@ use std::io::{self, BufWriter, Read, Write};
 const DEFAULT_TABLE: &str = "starstash_snapshots";
 const DEFAULT_KEY_COLUMN: &str = "key";
 const DEFAULT_CODEC_VERSION: i64 = 1;
-const BLOB_BUFFER_CAPACITY: usize = 16 * 1024;
+const BLOB_BUFFER_CAPACITY: usize = 256 * 1024;
 
 /// Configuration for [`SqliteSnapshotStore`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -213,8 +213,10 @@ impl<C: Borrow<Connection>> SqliteSnapshotStore<C> {
     pub fn remove_row(&self, key: &str) -> rusqlite::Result<()> {
         let table = &self.options.table;
         let key_col = &self.options.key_column;
-        self.connection()
-            .execute(&format!("DELETE FROM {table} WHERE {key_col}=?1"), [key])?;
+        let mut stmt = self
+            .connection()
+            .prepare_cached(&format!("DELETE FROM {table} WHERE {key_col}=?1"))?;
+        stmt.execute([key])?;
         Ok(())
     }
 
@@ -260,7 +262,7 @@ impl<C: Borrow<Connection>> SqliteSnapshotStore<C> {
 
         with_savepoint(conn, "starstash_store_snapshot", || {
             let row_id: i64 = {
-                let mut statement = conn.prepare(&format!(
+                let mut statement = conn.prepare_cached(&format!(
                     "INSERT INTO {table} ({key_col}, codec_version, payload, parked_at) \
                      VALUES (?1, ?2, ?3, CURRENT_TIMESTAMP) \
                      ON CONFLICT({key_col}) DO UPDATE SET \
@@ -322,13 +324,13 @@ impl<C: Borrow<Connection>> SqliteSnapshotStore<C> {
         let conn = self.connection();
         let table = &self.options.table;
         let key_col = &self.options.key_column;
-        let row: Option<(i64, i64)> = conn
-            .query_row(
-                &format!("SELECT codec_version, rowid FROM {table} WHERE {key_col}=?1"),
-                [key],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
+        let row: Option<(i64, i64)> = {
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT codec_version, rowid FROM {table} WHERE {key_col}=?1"
+            ))?;
+            stmt.query_row([key], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()?
+        };
         let Some((version, row_id)) = row else {
             return Ok(None);
         };
@@ -346,12 +348,41 @@ impl<C: Borrow<Connection>> SqliteSnapshotStore<C> {
 
 impl<C: Borrow<Connection>> SnapshotStore for SqliteSnapshotStore<C> {
     fn store(&mut self, key: &str, bytes: &[u8]) -> io::Result<()> {
-        self.store_with_writer(key, bytes.len(), |writer| {
-            writer
+        let size = i32::try_from(bytes.len())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        let conn = self.connection();
+        let table = &self.options.table;
+        let key_col = &self.options.key_column;
+        let codec_version = self.options.codec_version;
+
+        with_savepoint(conn, "starstash_store_snapshot", || {
+            let row_id: i64 = {
+                let mut statement = conn.prepare_cached(&format!(
+                    "INSERT INTO {table} ({key_col}, codec_version, payload, parked_at) \
+                     VALUES (?1, ?2, ?3, CURRENT_TIMESTAMP) \
+                     ON CONFLICT({key_col}) DO UPDATE SET \
+                     codec_version=excluded.codec_version, payload=excluded.payload, parked_at=excluded.parked_at \
+                     RETURNING rowid"
+                ))?;
+                let mut rows =
+                    statement.query(params![key, codec_version, ZeroBlob(size as u64)])?;
+                let row_id = rows
+                    .next()?
+                    .ok_or(rusqlite::Error::QueryReturnedNoRows)?
+                    .get(0)?;
+                while rows.next()?.is_some() {}
+                row_id
+            };
+            let mut blob =
+                conn.blob_open(rusqlite::MAIN_DB, table.as_str(), "payload", row_id, false)?;
+            let write_result = blob
                 .write_all(bytes)
-                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)));
+            let close_result = blob.close();
+            write_result?;
+            close_result?;
+            Ok(())
         })
-        .map(|_| ())
         .map_err(io::Error::other)
     }
 
